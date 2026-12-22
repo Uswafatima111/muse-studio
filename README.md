@@ -71,12 +71,24 @@ Import the repository into Vercel, add `FAL_KEY` to the project’s environment 
 
 ## Known limitations
 
-- A real generation requires a valid fal API key with Agent permission and sufficient account access/credits. Without it, the route returns an actionable configuration error.
-- The app does not yet render interactive `pending_inputs` questions or approval requests from the Agent. It shows the streamed assistant text, activity, and available media.
+- A real image or video generation requires a valid fal API key with Agent permission and may incur model-run charges. The project does not enforce a zero-cost account cap, so keep `FAL_KEY` unset to prevent API use.
+- The Agent SDK transport and response mapping have not been verified against a live request. No paid generation was submitted during implementation.
 - Follow-ups use `previous_response_id` continuity. Conversations are not synced to fal account conversation records by the app.
-- Reference image uploads are sent to fal CDN and are subject to fal retention policies.
+- Reference image uploads are sent to fal CDN and are subject to fal retention policies. The app accepts images as `input_image`; editing quality and model availability need a live generation to verify.
 - Saved media URLs can expire according to fal CDN retention.
+- Video response rendering is implemented for artifacts whose MIME type is `video/*`; actual video generation depends on account model access and has not been verified.
 - No user authentication, database, model picker, or shared workspace is included in Version 1.
+
+## Zero-cost use
+
+fal Agent access does not require a credit plan, but image and video model runs are billable. fal documents Agent reasoning and related non-generation features as free, and offers complimentary credits to select applicants; selection is not guaranteed. Do not add a key or submit generation requests if the budget must remain strictly zero. See [fal Agent access and pricing](https://fal.ai/docs/documentation/agent/access-and-pricing).
+
+## Local verification
+
+- `npm run typecheck` — passed.
+- `npm run build` — passed.
+- `npm test` — passed, 12 tests covering snapshot serialization, clarification rendering, approval payloads, answer-and-resume streaming, local history deletion and image-data exclusion, retry submission, and API error fallbacks.
+- Tests use local fixtures and a mocked Agent client. They do not call fal and do not verify live image or video generation, actual SDK authentication, or model availability.
 
 ## SDK reference
 
