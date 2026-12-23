@@ -30,10 +30,10 @@ export function deleteConversation<T extends { id: string }>(chats: T[], convers
   return chats.filter(chat => chat.id !== conversationId);
 }
 
-export function stripUploadedImageData<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(stripUploadedImageData) as T;
+export function stripUploadedImageData<T>(value: T, insideAttachment = false): T {
+  if (Array.isArray(value)) return value.map(item => stripUploadedImageData(item, insideAttachment)) as T;
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "imageData").map(([key, child]) => [key, stripUploadedImageData(child)])) as T;
+    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "imageData" && !(insideAttachment && key === "dataUrl")).map(([key, child]) => [key, stripUploadedImageData(child, key === "attachment")])) as T;
   }
   return value;
 }

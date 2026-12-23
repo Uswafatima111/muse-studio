@@ -5,6 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { AgentClient, AgentInputRequest, AgentResponseView } from "@fal-ai/client";
 import { AgentInputCard } from "../app/components/agent-input-card";
 import { apiErrorMessage, deleteConversation, makeApprovalAnswer, resetFailedAssistantTurn, resumeAgentAfterAnswer, retryTurn, serializeAgentSnapshot, stripUploadedImageData } from "../app/agent-utils";
+import { collectLibraryMedia, countStoredBytes, normalizePreferences, type WorkspaceChat } from "../app/workspace-utils";
+import { loadWorkspaceChats, persistWorkspaceChats, resolveAttachmentDataUrl, type AttachmentBlobStore, type TextStorage } from "../app/attachment-storage";
 
 const question: AgentInputRequest = { id: "input-1", type: "fal.input_request", kind: "clarification", status: "pending", prompt: "Choose a direction", questions: [{ id: "q-style", text: "Which style?", multiple: false, allow_text: true, options: [{ id: "photo", label: "Photographic", description: "Natural light" }, { id: "illustration", label: "Illustrated" }] }] };
 const artifact = { id: "artifact-1", type: "fal.artifact" as const, kind: "media" as const, media_type: "image" as const, revision: 1 as const, files: [{ role: "output", url: "https://fixture.invalid/image.png", mime_type: "image/png" }] };
@@ -65,10 +67,94 @@ test("conversation deletion removes only the selected conversation", () => {
   assert.deepEqual(deleteConversation(chats, "a"), [{ id: "b", title: "B" }]);
 });
 
-test("uploaded image data is stripped before localStorage serialization", () => {
-  const persisted = stripUploadedImageData([{ id: "chat", messages: [{ role: "user", text: "edit", imageData: "data:image/png;base64,fixture" }] }]);
-  assert.equal(JSON.stringify(persisted).includes("data:image"), false);
-  assert.deepEqual(persisted[0].messages[0], { role: "user", text: "edit" });
+test("uploaded reference image bytes are stripped from local conversation JSON", () => {
+  const attachment = { dataUrl: "data:image/png;base64,fixture", name: "ref.png", type: "image/png" };
+  const persisted = stripUploadedImageData([{ id: "chat", messages: [{ role: "user", text: "edit", imageData: "legacy image field", attachment }] }]);
+  assert.deepEqual(persisted[0].messages[0], { role: "user", text: "edit", attachment: { name: "ref.png", type: "image/png" } });
+});
+
+class MemoryTextStorage implements TextStorage {
+  value: string | null = null;
+  failWrites = false;
+  getItem() { return this.value; }
+  setItem(_key: string, value: string) { if (this.failWrites) throw new Error("quota exceeded"); this.value = value; }
+}
+
+class MemoryBlobStore implements AttachmentBlobStore {
+  blobs = new Map<string, Blob>();
+  failWrites = false;
+  async get(id: string) { return this.blobs.get(id) ?? null; }
+  async put(id: string, blob: Blob) { if (this.failWrites) throw new Error("storage unavailable"); this.blobs.set(id, blob); }
+  async delete(id: string) { this.blobs.delete(id); }
+}
+
+test("saved conversations reopen with attachment metadata and their IndexedDB image blob", async () => {
+  const local = new MemoryTextStorage();
+  const blobs = new MemoryBlobStore();
+  const chats: WorkspaceChat[] = [{ id: "chat", title: "Reference study", updated: 10, messages: [{ id: "user", role: "user", text: "edit this", attachment: { id: "image-1", name: "ref.png", type: "image/png", dataUrl: "data:image/png;base64,aGVsbG8=" } }] }];
+
+  assert.deepEqual(await persistWorkspaceChats(chats, "conversations", local, blobs), { saved: true });
+  assert.equal(local.value?.includes("data:image"), false);
+  const reopened = await loadWorkspaceChats("conversations", local, blobs);
+  assert.equal(reopened.chats[0].messages[0].attachment?.id, "image-1");
+  const savedBlob = await blobs.get("image-1");
+  assert.equal(savedBlob?.type, "image/png");
+  assert.equal(await savedBlob?.text(), "hello");
+});
+
+test("legacy inline reference images migrate to blob storage on conversation reopen", async () => {
+  const local = new MemoryTextStorage();
+  const blobs = new MemoryBlobStore();
+  local.value = JSON.stringify([{ id: "chat", title: "Old chat", updated: 1, messages: [{ id: "user", role: "user", text: "use this", attachment: { dataUrl: "data:image/png;base64,b2xk", name: "old.png", type: "image/png" } }] }]);
+
+  const reopened = await loadWorkspaceChats("conversations", local, blobs);
+  const attachment = reopened.chats[0].messages[0].attachment;
+  assert.equal(reopened.migrated, true);
+  assert.ok(attachment?.id);
+  assert.equal(attachment?.dataUrl, "data:image/png;base64,b2xk");
+  assert.equal(local.value?.includes("dataUrl"), false);
+  assert.equal(await (await blobs.get(attachment!.id))?.text(), "old");
+});
+
+test("attachment storage failure leaves existing saved conversation JSON untouched", async () => {
+  const local = new MemoryTextStorage();
+  const blobs = new MemoryBlobStore();
+  local.value = "previous saved conversations";
+  blobs.failWrites = true;
+  const chats: WorkspaceChat[] = [{ id: "chat", title: "New", updated: 2, messages: [{ id: "user", role: "user", text: "keep this", attachment: { id: "image-2", name: "ref.png", type: "image/png", dataUrl: "data:image/png;base64,bmV3" } }] }];
+
+  const result = await persistWorkspaceChats(chats, "conversations", local, blobs);
+  assert.equal(result.saved, false);
+  assert.equal(local.value, "previous saved conversations");
+});
+
+test("failed legacy attachment migration preserves the original conversation for another attempt", async () => {
+  const local = new MemoryTextStorage();
+  const blobs = new MemoryBlobStore();
+  const legacy = [{ id: "chat", title: "Old chat", updated: 1, messages: [{ id: "user", role: "user", text: "keep image", attachment: { dataUrl: "data:image/png;base64,b2xk", name: "old.png", type: "image/png" } }] }];
+  local.value = JSON.stringify(legacy);
+  blobs.failWrites = true;
+
+  const reopened = await loadWorkspaceChats("conversations", local, blobs);
+  assert.equal(reopened.canPersist, true);
+  assert.ok(reopened.error);
+  assert.equal(reopened.chats[0].messages[0].attachment?.dataUrl, legacy[0].messages[0].attachment.dataUrl);
+  assert.equal(local.value, JSON.stringify(legacy));
+});
+
+test("localStorage quota failure reports a failed save without replacing prior data", async () => {
+  const local = new MemoryTextStorage();
+  const blobs = new MemoryBlobStore();
+  local.value = "previous saved conversations";
+  local.failWrites = true;
+  const result = await persistWorkspaceChats([{ id: "chat", title: "New", updated: 2, messages: [] }], "conversations", local, blobs);
+  assert.equal(result.saved, false);
+  assert.equal(local.value, "previous saved conversations");
+});
+
+test("missing persisted reference images resolve to null instead of throwing", async () => {
+  const image = await resolveAttachmentDataUrl({ id: "gone", name: "lost.png", type: "image/png" }, new MemoryBlobStore());
+  assert.equal(image, null);
 });
 
 test("retry resubmits the prompt immediately before the failed response", async () => {
@@ -78,11 +164,11 @@ test("retry resubmits the prompt immediately before the failed response", async 
 });
 
 test("retry reuses and resets the failed assistant message without duplicating user messages", () => {
-  const messages = [{ id: "user-1", role: "user", text: "try again" }, { id: "assistant-1", role: "assistant", text: "", error: "timeout" }];
+  const messages = [{ id: "user-1", role: "user", text: "try again" }, { id: "assistant-1", role: "assistant", text: "", provider: "pollinations" as const, error: "timeout" }];
   const retried = resetFailedAssistantTurn(messages, "assistant-1");
   assert.equal(retried.length, 2);
   assert.equal(retried[0], messages[0]);
-  assert.deepEqual(retried[1], { id: "assistant-1", role: "assistant", text: "", error: undefined, status: "Waking up the muse…" });
+  assert.deepEqual(retried[1], { id: "assistant-1", role: "assistant", text: "", provider: "pollinations", error: undefined, status: "Waking up the muse…" });
 });
 
 test("API error JSON is returned as a useful message", async () => {
@@ -93,4 +179,21 @@ test("API error JSON is returned as a useful message", async () => {
 test("malformed API error responses fall back without throwing", async () => {
   const message = await apiErrorMessage({ json: async () => { throw new Error("bad json"); } }, "Could not reach the creative agent.");
   assert.equal(message, "Could not reach the creative agent.");
+});
+
+test("settings normalize safely and persist supported preferences", () => {
+  assert.deepEqual(normalizePreferences({ provider: "pollinations", accent: "teal", density: "compact", reducedMotion: true, theme: "golden" }), { provider: "pollinations", accent: "teal", density: "compact", reducedMotion: true, theme: "golden" });
+  assert.deepEqual(normalizePreferences({ provider: "unknown", accent: "violet", density: "huge" }), { provider: "agent", accent: "blue", density: "comfortable", reducedMotion: false, theme: "cream" });
+});
+
+test("media library is derived only from assistant media in saved chats", () => {
+  const items = collectLibraryMedia([{ id: "chat-1", title: "Still life", updated: 123, messages: [
+    { id: "u", role: "user", text: "make it", media: [{ url: "https://fixture.invalid/input.png", mimeType: "image/png", name: "input" }] },
+    { id: "a", role: "assistant", text: "done", createdAt: 100, media: [{ url: "https://fixture.invalid/output.png", mimeType: "image/png", name: "output" }] },
+  ] }]);
+  assert.deepEqual(items, [{ url: "https://fixture.invalid/output.png", mimeType: "image/png", name: "output", conversationId: "chat-1", conversationTitle: "Still life", createdAt: 100 }]);
+});
+
+test("stored conversation size is measured from serialized local data", () => {
+  assert.equal(countStoredBytes([]), new TextEncoder().encode("[]").byteLength);
 });
