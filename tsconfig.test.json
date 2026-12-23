@@ -9,6 +9,6 @@
     "outDir": ".test-dist",
     "rootDir": "."
   },
-  "include": ["tests/**/*.tsx", "app/agent-utils.ts", "app/components/agent-input-card.tsx"],
+  "include": ["tests/**/*", "app/agent-utils.ts", "app/components/agent-input-card.tsx", "app/providers/pollinations-classic.ts"],
   "exclude": ["node_modules", ".next"]
 }

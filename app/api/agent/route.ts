@@ -5,6 +5,13 @@ import { resumeAgentAfterAnswer, serializeAgentSnapshot } from "../../agent-util
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+// Expose only whether the server has credentials; never return the credential itself.
+export async function GET() {
+  return Response.json({ configured: Boolean(process.env.FAL_KEY) }, {
+    headers: { "Cache-Control": "no-store" },
+  });
+}
+
 type Body = { prompt?: string; previousResponseId?: string; responseId?: string; inputRequestId?: string; answer?: { kind: "approval"; decision: "approve" | "reject" } | { kind: "answers"; answers: Array<{ question_id: string; selected_option_ids: string[]; text?: string }> }; image?: { dataUrl: string; name: string; type: string } };
 
 export async function POST(request: NextRequest) {
