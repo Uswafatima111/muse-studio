@@ -7,6 +7,7 @@ import { AgentInputCard } from "../app/components/agent-input-card";
 import { apiErrorMessage, deleteConversation, makeApprovalAnswer, resetFailedAssistantTurn, resumeAgentAfterAnswer, retryTurn, serializeAgentSnapshot, stripUploadedImageData } from "../app/agent-utils";
 import { collectLibraryMedia, countStoredBytes, normalizePreferences, type WorkspaceChat } from "../app/workspace-utils";
 import { loadWorkspaceChats, persistWorkspaceChats, resolveAttachmentDataUrl, type AttachmentBlobStore, type TextStorage } from "../app/attachment-storage";
+import { MAX_REFERENCE_DATA_URL_BYTES, prepareReferenceImage, ReferenceImageProcessingError } from "../app/reference-image";
 
 const question: AgentInputRequest = { id: "input-1", type: "fal.input_request", kind: "clarification", status: "pending", prompt: "Choose a direction", questions: [{ id: "q-style", text: "Which style?", multiple: false, allow_text: true, options: [{ id: "photo", label: "Photographic", description: "Natural light" }, { id: "illustration", label: "Illustrated" }] }] };
 const artifact = { id: "artifact-1", type: "fal.artifact" as const, kind: "media" as const, media_type: "image" as const, revision: 1 as const, files: [{ role: "output", url: "https://fixture.invalid/image.png", mime_type: "image/png" }] };
@@ -155,6 +156,38 @@ test("localStorage quota failure reports a failed save without replacing prior d
 test("missing persisted reference images resolve to null instead of throwing", async () => {
   const image = await resolveAttachmentDataUrl({ id: "gone", name: "lost.png", type: "image/png" }, new MemoryBlobStore());
   assert.equal(image, null);
+});
+
+test("oversized reference images are prepared as a separate bounded request copy", async () => {
+  const original = new Blob(["o".repeat(5 * 1024 * 1024)], { type: "image/png" });
+  const originalBytes = await original.arrayBuffer();
+  let compressedFrom: Blob | undefined;
+  const compressedBlob = new Blob(["compressed"], { type: "image/webp" });
+  const prepared = await prepareReferenceImage(original, async source => { compressedFrom = source; return compressedBlob; }, async () => "data:image/webp;base64,c21hbGw=");
+
+  assert.equal(compressedFrom, original);
+  assert.equal(prepared.type, "image/webp");
+  assert.equal(prepared.dataUrl, "data:image/webp;base64,c21hbGw=");
+  assert.equal(prepared.dataUrl.length < MAX_REFERENCE_DATA_URL_BYTES, true);
+  assert.deepEqual(await original.arrayBuffer(), originalBytes);
+});
+
+test("reference image compression failures produce a clear processing error", async () => {
+  const original = new Blob(["original"], { type: "image/jpeg" });
+  await assert.rejects(prepareReferenceImage(original, async () => { throw new Error("canvas failed"); }), ReferenceImageProcessingError);
+});
+
+test("reference images that remain over the encoded target are rejected", async () => {
+  const original = new Blob(["original"], { type: "image/webp" });
+  const overLimit = `data:image/webp;base64,${"a".repeat(MAX_REFERENCE_DATA_URL_BYTES)}`;
+  await assert.rejects(prepareReferenceImage(original, async () => new Blob(["compressed"], { type: "image/webp" }), async () => overLimit), /below 2.5 MB/);
+});
+
+test("unsupported image formats are rejected before compression", async () => {
+  const original = new Blob(["unsupported"], { type: "image/gif" });
+  let called = false;
+  await assert.rejects(prepareReferenceImage(original, async () => { called = true; return original; }), /PNG, JPEG, or WebP/);
+  assert.equal(called, false);
 });
 
 test("retry resubmits the prompt immediately before the failed response", async () => {

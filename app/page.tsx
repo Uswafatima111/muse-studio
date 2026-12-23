@@ -7,6 +7,7 @@ import type { AgentInputRequest } from "@fal-ai/client";
 import { AgentInputCard } from "./components/agent-input-card";
 import { apiErrorMessage, deleteConversation, makeApprovalAnswer, resetFailedAssistantTurn, stripUploadedImageData } from "./agent-utils";
 import { createIndexedDbAttachmentStore, deleteWorkspaceAttachments, loadWorkspaceChats, persistWorkspaceChats, resolveAttachmentDataUrl } from "./attachment-storage";
+import { dataUrlToBlob, prepareReferenceImage, SUPPORTED_REFERENCE_IMAGE_TYPES } from "./reference-image";
 import { collectLibraryMedia, countStoredBytes, DEFAULT_PREFERENCES, normalizePreferences, type Preferences, type WorkspaceChat, type WorkspaceMessage } from "./workspace-utils";
 
 type Media = { url: string; mimeType: string; name: string };
@@ -178,7 +179,17 @@ export default function Home() {
         setSessionTokens(total => total + estimateTokens("Image ready · Pollinations Classic"));
         return;
       }
-      const response = await fetch("/api/agent", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value || "Describe and creatively use this image.", previousResponseId: existing?.responseId, image }) });
+      let requestImage: { dataUrl: string; name: string; type: string } | undefined;
+      if (image) {
+        const compressed = await prepareReferenceImage(dataUrlToBlob(image.dataUrl));
+        requestImage = { dataUrl: compressed.dataUrl, name: image.name, type: compressed.type };
+      }
+      const agentBody = { prompt: value || "Describe and creatively use this image.", previousResponseId: existing?.responseId, image: requestImage };
+      const serializedAgentBody = JSON.stringify(agentBody);
+      if (requestImage && new TextEncoder().encode(serializedAgentBody).byteLength > 4 * 1024 * 1024) {
+        throw new Error("The prompt and compressed reference still exceed the safe upload size. Shorten the prompt or choose a smaller image.");
+      }
+      const response = await fetch("/api/agent", { method: "POST", headers: { "Content-Type": "application/json" }, body: serializedAgentBody });
       if (!response.ok) throw new Error(await apiErrorMessage(response, "Could not reach the creative agent."));
       if (!response.body) throw new Error("Streaming is not available in this browser.");
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ""; let latest: ReturnType<typeof readResponse> | null = null;
@@ -227,7 +238,7 @@ export default function Home() {
 
   function pickImage(file?: File) {
     if (!file) return;
-    if (!file.type.startsWith("image/")) { setNotice("Choose an image file to attach."); return; }
+    if (!SUPPORTED_REFERENCE_IMAGE_TYPES.has(file.type.toLowerCase())) { setNotice("Reference images must be PNG, JPEG, or WebP. Choose a supported image file."); return; }
     if (file.size > 8 * 1024 * 1024) { setNotice("Choose an image under 8 MB."); return; }
     const reader = new FileReader(); reader.onload = () => setAttachment({ id: uid(), dataUrl: String(reader.result), name: file.name, type: file.type }); reader.onerror = () => setNotice("That reference image could not be read. Choose it again or try another file."); reader.readAsDataURL(file); if (fileRef.current) fileRef.current.value = "";
   }
@@ -308,7 +319,7 @@ export default function Home() {
         {view === "workspace" && <div className={`composer-wrap ${messages.length ? "chat-composer" : ""}`}><form className="composer" onSubmit={event => { event.preventDefault(); void send(); }}>
           <textarea ref={composerRef} value={prompt} onChange={event => setPrompt(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder="Describe what you’d like to create…" rows={2} aria-label="Creative prompt"/>
           {attachment && <div className="attachment"><div className="attachment-preview"><img src={attachment.dataUrl} alt={`Reference: ${attachment.name}`}/><button type="button" aria-label="Remove reference image" onClick={() => { setAttachment(null); if (fileRef.current) fileRef.current.value = ""; }}><X size={14}/></button></div><span className="attachment-name" title={attachment.name}>{attachment.name}</span></div>}
-          <div className="composer-footer"><div className="composer-tools"><button type="button" className="reference-button" onClick={() => fileRef.current?.click()} title="Add reference image"><ImagePlus size={16}/><span>Reference</span></button><input ref={fileRef} type="file" accept="image/*" hidden onChange={event => pickImage(event.target.files?.[0])}/><span className="tool-divider"/><label className="provider-select"><span className="provider-spark"><Sparkles size={15}/></span><select aria-label="Generation provider" value={preferences.provider} onChange={event => setPref("provider", event.target.value as Preferences["provider"])}><option value="agent">fal Agent</option><option value="pollinations">Pollinations image · keyless</option></select><ChevronDown size={13}/></label></div><div className="send-side"><span className="send-hint">Enter to send</span><button type="submit" className="send-button" disabled={busy || (!prompt.trim() && !attachment)} aria-label="Send prompt">{busy ? <LoaderCircle size={17} className="spin"/> : <ArrowUp size={19}/>}</button></div></div>
+          <div className="composer-footer"><div className="composer-tools"><button type="button" className="reference-button" onClick={() => fileRef.current?.click()} title="Add reference image"><ImagePlus size={16}/><span>Reference</span></button><input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={event => pickImage(event.target.files?.[0])}/><span className="tool-divider"/><label className="provider-select"><span className="provider-spark"><Sparkles size={15}/></span><select aria-label="Generation provider" value={preferences.provider} onChange={event => setPref("provider", event.target.value as Preferences["provider"])}><option value="agent">fal Agent</option><option value="pollinations">Pollinations image · keyless</option></select><ChevronDown size={13}/></label></div><div className="send-side"><span className="send-hint">Enter to send</span><button type="submit" className="send-button" disabled={busy || (!prompt.trim() && !attachment)} aria-label="Send prompt">{busy ? <LoaderCircle size={17} className="spin"/> : <ArrowUp size={19}/>}</button></div></div>
         </form><div className="composer-footnote">{preferences.provider === "pollinations" ? "Image only · one new image per 45 seconds per IP" : falStatus === "not-configured" ? "fal Agent requires an API key before submission. Add FAL_KEY to the server environment." : falStatus === "unavailable" ? "fal status is unavailable. You can still submit; the server will check credentials." : "Shift + Enter for a new line · Your ideas stay on this device"}</div></div>}
         <div className="token-meter" aria-live="polite"><span>Prompt <b>Estimated · {estimateTokens(messages.filter(item => item.role === "user").map(item => item.text).join(" "))} tokens</b></span><span>Response <b>Estimated · {estimateTokens(messages.filter(item => item.role === "assistant").map(item => item.text).join(" "))} tokens</b></span><span>Conversation <b>~{estimateTokens(messages.map(item => item.text).join(" "))}</b></span><span>Session <b>~{sessionTokens}</b></span></div>
       </div>

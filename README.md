@@ -102,7 +102,7 @@ fal Agent access does not require a credit plan, but image and video model runs 
 
 - `npm run typecheck` — passed.
 - `npm run build` — passed.
-- `npm test` — passed, 27 tests covering SDK snapshot and question handling, answer-and-resume streaming, retry and error behavior, local history, attachment migration and storage failures, preference normalization, derived library media, and mocked Pollinations URL, response, rate-limit, and failure handling.
+- `npm test` — passed, 31 tests covering SDK snapshot and question handling, answer-and-resume streaming, retry and error behavior, local history, attachment migration and storage failures, reference-image request compression, preference normalization, derived library media, and mocked Pollinations URL, response, rate-limit, and failure handling.
 - Tests use local fixtures and a mocked Agent client. They do not call fal and do not verify live image or video generation, actual SDK authentication, or model availability.
 
 The exact supplied official camera emblem is stored at `public/muse-studio-logo.webp` and shown proportionally on a warm cream tile. Its source bytes are PNG, so Next serves this requested `.webp` path with the correct `image/png` response type without changing the image.
